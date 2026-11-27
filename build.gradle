@@ -1,0 +1,117 @@
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+
+plugins {
+    id 'java'
+    id 'idea'
+}
+
+group = 'me.frep.vulcan'
+version = '2.9.7.17'
+base { archivesName = 'Vulcan' }
+
+// Intentionally offline: these are real, pinned API jars, never the target plugin.
+def dependencyLock = new JsonSlurper().parse(file('dependencies.lock.json'))
+def pinnedLibraries = dependencyLock.dependencies.collect { file(it.file) }
+dependencies { compileOnly files(pinnedLibraries) }
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(22) }
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 8
+    options.encoding = 'UTF-8'
+    options.compilerArgs.addAll(['-proc:none', '-Xlint:-options', '-Xmaxerrs', '3000'])
+    options.debug = true
+    options.debugOptions.debugLevel = 'source,lines'
+    options.incremental = false
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+def digest = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() }
+tasks.register('verifyDependencies') {
+    group = 'verification'
+    description = 'Verify exact local API jars and reject substituted target-plugin classes.'
+    inputs.files(pinnedLibraries)
+    inputs.file('dependencies.lock.json')
+    doLast {
+        def actual = fileTree('libs').matching { include '*.jar' }.files.collect { it.name }.sort()
+        def expected = pinnedLibraries.collect { it.name }.sort()
+        if (actual != expected) throw new GradleException('libs/ differs from dependencies.lock.json')
+        dependencyLock.dependencies.each { dep ->
+            def input = file(dep.file)
+            if (!input.isFile() || digest(input.bytes) != dep.sha256) {
+                throw new GradleException("Missing or changed dependency: ${dep.file}")
+            }
+            new ZipFile(input).withCloseable { zip ->
+                if (zip.entries().toList().any { it.name.startsWith('me/frep/vulcan/') && it.name.endsWith('.class') }) {
+                    throw new GradleException("Target-plugin classes forbidden in compileOnly dependency: ${dep.file}")
+                }
+            }
+        }
+        println "DEPENDENCIES_OK count=${pinnedLibraries.size()} scope=compileOnly targetPluginClasses=0"
+    }
+}
+tasks.named('compileJava') { dependsOn 'verifyDependencies' }
+
+// Preserve the original resource content, including the original copyright notice.
+tasks.named('processResources') { exclude 'META-INF/MANIFEST.MF' }
+tasks.named('jar') {
+    manifest { from 'src/main/resources/META-INF/MANIFEST.MF' }
+}
+
+tasks.register('verifyBuiltJar') {
+    group = 'verification'
+    description = 'Check class/resource contents without loading or starting the plugin.'
+    dependsOn 'jar'
+    doLast {
+        def outputJar = tasks.named('jar').get().archiveFile.get().asFile
+        def expected = [:]
+        sourceSets.main.output.classesDirs.files.each { root ->
+            if (root.isDirectory()) fileTree(root).matching { include '**/*.class' }.files.each { f ->
+                expected[root.toPath().relativize(f.toPath()).toString().replace('\\', '/')] = f.bytes
+            }
+        }
+        def resourceRoot = file('src/main/resources')
+        fileTree(resourceRoot).files.each { f ->
+            expected[resourceRoot.toPath().relativize(f.toPath()).toString().replace('\\', '/')] = f.bytes
+        }
+        int classCount = 0
+        int resourceCount = 0
+        new ZipFile(outputJar).withCloseable { zip ->
+            def entries = zip.entries().toList().findAll { !it.directory }
+            if (entries.collect { it.name }.toSet() != expected.keySet()) {
+                throw new GradleException('Archive entries differ from compiled classes and source resources')
+            }
+            entries.each { entry ->
+                byte[] bytes = zip.getInputStream(entry).withCloseable { it.bytes }
+                if (!Arrays.equals(bytes, expected[entry.name])) throw new GradleException("Archive byte mismatch: ${entry.name}")
+                if (entry.name.endsWith('.class')) {
+                    classCount++
+                    if (bytes.length < 8 || (bytes[6] & 255) != 0 || (bytes[7] & 255) != 52) {
+                        throw new GradleException("Not Java 8 bytecode: ${entry.name}")
+                    }
+                } else resourceCount++
+            }
+        }
+        if (!expected.containsKey('me/frep/vulcan/spigot/VulcanPlugin.class')) throw new GradleException('Plugin entry point absent')
+        def report = [jar: outputJar.name, sha256: digest(outputJar.bytes), classes: classCount,
+                      resources: resourceCount, resourceBytesExact: true, classMajorVersion: 52,
+                      pluginStarted: false, sourceCheckpoint: '135']
+        def reportFile = layout.buildDirectory.file('reports/build-contract.json').get().asFile
+        reportFile.parentFile.mkdirs()
+        reportFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(report)) + '\n'
+        println "JAR_CONTRACT_OK classes=${classCount} resources=${resourceCount} javaMajor=52 pluginStarted=false"
+    }
+}
+tasks.named('check') { dependsOn 'verifyBuiltJar' }
+tasks.named('idea') { dependsOn 'verifyDependencies' }
